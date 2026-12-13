@@ -1,124 +1,80 @@
 {-# LANGUAGE RecordWildCards #-}
 
 module Service.Adapters.Zigbee2MQTT
- ( deltasToState
+ ( AdapterMessage
+ , deltasToState
+ , initAdapter
  , topicCallbacks
  )
 where
 
--- import Text.Pretty.Simple (pPrintLightBg)
+import Text.Pretty.Simple (pPrintLightBg)
+import Debug.Pretty.Simple (pTraceShowM)
 
-import Control.Applicative ((*>))
-import Control.Lens ((^?), (^..), _Just, folded, ix)
-import Control.Monad (guard, when)
-import Data.Aeson (Value(..), (.:), decode, withObject)
+import Control.Lens ((^?), (^.), (^..), (.~), (&), _Just, folded, ix)
+import Control.Monad (when)
+import Data.Aeson (Value(..), (.:), (.:?), decode, eitherDecode, withObject)
 import Data.Aeson.Key (fromText, toText)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.KeyMap (foldMapWithKey)
-import Data.Aeson.Types (parseMaybe)
+import Data.Aeson.Types (Parser, parseEither, parseFieldMaybe, parseMaybe)
 import Data.ByteString.Lazy (ByteString)
 import Data.Foldable (foldl', for_)
+import Data.Either (Either(..))
 import qualified Data.HashMap.Strict as M
 import qualified Data.HashSet as HashSet
-import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import qualified Data.Text as T
-import Network.MQTT.Topic (Topic, unTopic)
-import Prelude (Bool(..), Eq, IO, Show, (.), ($), (=<<), (<>), (>), (==), (/=), (&&), filter, not, null, pure)
-import Service.Adapters.Capability (Address, _Binary, kind)
-import Service.Adapters.Device (Device(..), DeviceId, Devices(..), capabilities, name)
-import Service.Adapters.DeviceStore (DeltaBatch, DeviceState, DeviceStore(..), DeviceMessage(..), FrontendMessage(..))
-import Service.Adapters.Group (Groups(..))
-import Service.Adapters.MQTT (Captures(..), TopicCallbacks(..), TopicCallbackArgs(..))
-import UnliftIO.STM (atomically, readTVar, readTVarIO, writeTChan, writeTVar)
+import Data.Traversable (traverse)
+import qualified Network.MQTT.Client as MQTT
+import Network.MQTT.Client (MQTTClient)
+import Network.MQTT.Topic (Topic, mkFilter, mkTopic, unTopic)
+import Prelude (Bool(..), Eq, IO, Show, String, (.), ($), (<$>), (=<<), (>>=), (<>), (>), (==), (/=), (&&), filter, flip, not, null, pure)
+import Service.Adapters.Event (AdapterEvent(..), InventoryChange(..))
+import Service.Adapters.Capability (Address, _Binary, kind, parseCapabilities)
+import Service.Adapters.Device (Device(..), DeviceId(..), capabilities, name)
+import Service.Adapters.DeviceStore (DeltaBatch, DeviceState, DeviceStore(..), devices, deviceState, groups, modifyDeviceStore')
+import qualified Service.Adapters.Group as Group
+import Service.Adapters.Group (Group(..))
+import Service.Adapters.MQTT (Msg, TopicCallbacks(..))
+import Service.Adapters.Transport as Transport
+import UnliftIO.STM (TBQueue, TVar, atomically, readTBQueue, readTVar, readTVarIO, writeTBQueue)
 
-matches :: Topic -> TopicCallbackArgs -> Topic -> IO (Maybe Captures)
-matches matchTopic _callbackArgs msgTopic =
-  pure $
-    guard (matchTopic == msgTopic) *> pure (Zigbee2MQTTCaptures matchTopic)
+data AdapterMessage
+  = DeviceSchemaUpdate Topic Msg
+  | GroupSchemaUpdate Topic Msg
+  | DeviceStateUpdate Topic Msg
 
-matchesDeviceStateTopic :: TopicCallbackArgs -> Topic -> IO (Maybe Captures)
-matchesDeviceStateTopic TopicCallbackArgs { deviceStore } msgTopic = do
+matchesDeviceStateTopic :: TVar DeviceStore -> Topic -> IO Bool
+matchesDeviceStateTopic deviceStore msgTopic = do
   deviceStore' <- readTVarIO deviceStore
 
+  -- TODO memoize or something
   let
-    deviceNames = HashSet.fromList $ devices deviceStore' ^.. folded . name
+    deviceNames = HashSet.fromList $ deviceStore' ^.. devices . folded . name
   
   pure $
     case T.splitOn "/" $ unTopic msgTopic of
-      ["zigbee2mqtt", deviceName] -> do
-        guard (HashSet.member deviceName deviceNames) *>
-          pure (Zigbee2MQTTCaptures msgTopic)
+      ["zigbee2mqtt", deviceName] ->
+        HashSet.member deviceName deviceNames
 
       _ ->
-        Nothing
+        False
 
-topicCallbacks :: TopicCallbacks
-topicCallbacks = TopicCallbacks 
-  [ (matches "zigbee2mqtt/bridge/devices", deviceSpecsCallback)
-  , (matches "zigbee2mqtt/bridge/groups", groupSpecsCallback)
-  , (matchesDeviceStateTopic, deviceStateCallback)
+topicCallbacks :: TVar DeviceStore -> TBQueue AdapterMessage -> TopicCallbacks
+topicCallbacks deviceStore z2mIngress = TopicCallbacks 
+  [ ( pure . (==) "zigbee2mqtt/bridge/devices"
+    , \topic msg -> atomically $ writeTBQueue z2mIngress $ DeviceSchemaUpdate topic msg
+    )
+
+  , ( pure . (==) "zigbee2mqtt/bridge/groups"
+    , \topic msg -> atomically $ writeTBQueue z2mIngress $ GroupSchemaUpdate topic msg
+    )
+
+  , ( matchesDeviceStateTopic deviceStore
+    , \topic msg -> atomically $ writeTBQueue z2mIngress $ DeviceStateUpdate topic msg
+    )
   ]
-
-deviceSpecsCallback :: TopicCallbackArgs -> Captures -> IO ()
-deviceSpecsCallback (TopicCallbackArgs { msg, deviceStore, deviceUpdatesChan }) (Zigbee2MQTTCaptures _topic) =
-  for_ (decode msg :: Maybe Devices) $ \devices ->
-    atomically $ do
-      deviceStore' <- readTVar deviceStore
-      -- should we do some cleanup of the deviceStore here
-      -- based on new state schema we pull? Remove
-      -- non-existent devices/capabilities/now-disabled
-      -- devices, etc.?
-      writeTVar deviceStore $
-        DeviceStore (loadDevices devices) (deviceState deviceStore') (groups deviceStore')
-      writeTChan deviceUpdatesChan DevicesUpdated
-deviceSpecsCallback _topicCallbackArgs _captures = pure ()
-
-groupSpecsCallback :: TopicCallbackArgs -> Captures -> IO ()
-groupSpecsCallback (TopicCallbackArgs { msg, deviceStore, deviceUpdatesChan }) (Zigbee2MQTTCaptures _topic) =
-  -- putStrLn $ show msg
-  for_ (decode msg :: Maybe Groups) $ \groups ->
-    atomically $ do
-      deviceStore' <- readTVar deviceStore
-      -- ditto question from Devices above wrt cleanup
-      writeTVar deviceStore $
-        DeviceStore (devices deviceStore') (deviceState deviceStore') (loadGroups groups)
-      writeTChan deviceUpdatesChan GroupsUpdated
-groupSpecsCallback _topicCallbackArgs _captures = pure ()
-
---
--- what to do about this...
---
-
-deviceStateCallback :: TopicCallbackArgs -> Captures -> IO ()
-deviceStateCallback (TopicCallbackArgs { msg, deviceStore, frontendUpdatesChan }) (Zigbee2MQTTCaptures _topic) =
-  -- this needs to filter based on whether or not this is a
-  -- legit device state update message
-  atomically $ do
-    deviceStore' <- readTVar deviceStore
-    for_ (decodeStateUpdate (devices deviceStore') msg) $ \stateUpdate -> do
-      let
-        deviceState' =
-          fromMaybe M.empty $
-            M.lookup (deviceId stateUpdate) (deviceState deviceStore')
-        deltas =
-          calculateDeltas deviceState' (stateValues stateUpdate)
-
-      writeTVar
-        deviceStore
-        deviceStore' {
-          deviceState =
-            M.insertWith
-             M.union
-             (deviceId stateUpdate)
-             (M.fromList $ stateValues stateUpdate)
-             (deviceState deviceStore')
-          }
-
-      when (not . null $ deltas) $
-        writeTChan frontendUpdatesChan $
-          FDeviceStateUpdated (deviceId stateUpdate, deltas)
-deviceStateCallback _topicCallbackArgs _capture = pure ()  
-
 
 calculateDeltas
   :: DeviceState -- M.HashMap Address Value
@@ -127,12 +83,10 @@ calculateDeltas
 calculateDeltas currentState =
   filter (\(prop, val) -> M.lookup prop currentState /= Just val)
 
-
 data StateUpdate = StateUpdate
   { deviceId :: DeviceId
   , stateValues :: [ (Address, Value) ]
   } deriving (Eq, Show)
-
 
 normalizeState :: T.Text -> Value -> Maybe Device -> Value
 normalizeState k v mDevice =
@@ -144,17 +98,16 @@ normalizeState k v mDevice =
     _ ->
       v
 
-
 decodeStateUpdate :: M.HashMap DeviceId Device -> ByteString -> Maybe StateUpdate
-decodeStateUpdate devices stateUpdateStr =
+decodeStateUpdate deviceMap stateUpdateStr =
   parseMaybe parseStateUpdate =<< decode stateUpdateStr
   where
     parseStateUpdate = withObject "StateUpdate" $ \su -> do
       device <- su .: "device"
-      deviceId <- device .: "ieeeAddr"
+      deviceId <- DeviceId <$> device .: "ieeeAddr"
 
       let
-        mDevice = devices ^? ix deviceId
+        mDevice = deviceMap ^? ix deviceId
 
         prepend :: T.Text -> T.Text -> T.Text
         prepend prefix key =
@@ -195,7 +148,7 @@ denormalizeState k v mDevice =
       v
 
 deltasToState :: DeviceStore -> DeltaBatch -> Value
-deltasToState DeviceStore{ devices } (deviceId, deltas) = 
+deltasToState deviceStore (deviceId, deltas) = 
   foldl'
     (\o (propAddr, val) ->
        deltasToState' o (propAddr, denormalizeState propAddr val mDevice)
@@ -203,7 +156,7 @@ deltasToState DeviceStore{ devices } (deviceId, deltas) =
     (Object KM.empty)
     deltas
   where
-    mDevice = devices ^? ix deviceId
+    mDevice = deviceStore ^? devices . ix deviceId
 
     deltasToState' :: Value -> (Address, Value) -> Value
     deltasToState' (Object obj) (propAddr, val) =
@@ -224,3 +177,150 @@ deltasToState DeviceStore{ devices } (deviceId, deltas) =
     -- we probably shouldn't get here but this discards any nested
     -- value, kinda not so great
     deltasToState' val' (_propAddr, _val) = val'
+
+initAdapter
+  :: TBQueue AdapterMessage
+  -> TBQueue AdapterEvent
+  -> MQTTClient
+  -> TVar DeviceStore
+  -> IO ()
+initAdapter z2mIngress adapterEvents mc deviceStore = do
+
+  -- on initialization, subscribe to default Z2M topics
+  for_ ["zigbee2mqtt/bridge/devices", "zigbee2mqtt/bridge/groups"] $ \topicText ->
+    for_ (mkFilter topicText) $ \topic ->
+      MQTT.subscribe mc [(topic, MQTT.subOptions)] []
+
+  go
+
+  -- maybe don't need to resubscribe to a lot of devices, but it
+  -- should be a replacement operation even if a bit inefficient. Can
+  -- clean it up later to avoid resubscribing to existing device
+  -- topics
+  where
+    go = do
+      adapterMsg <- atomically $ readTBQueue z2mIngress
+      case adapterMsg of
+        DeviceSchemaUpdate _topic msg -> do
+          let
+            parsedDevices =
+              case parseDevices msg of
+                Left _error -> []  -- report this somehow
+                Right ds -> ds
+
+            parsedDevicesMap =
+              M.fromList [ (_deviceId d, d) | d <- parsedDevices ]
+
+          atomically $
+            modifyDeviceStore' deviceStore $ devices .~ parsedDevicesMap
+
+          for_ parsedDevices $ \device -> do
+            let
+              subTopicText = "zigbee2mqtt/" <> device ^. name
+              getTopicText = subTopicText <> "/get"
+            for_ (mkFilter subTopicText) $ \topic -> do
+              MQTT.subscribe mc [(topic, MQTT.subOptions)] []
+            for_ (mkTopic getTopicText) $ \topic -> do
+              MQTT.publish mc topic "{\"state\": \"\"}" False
+
+          atomically $
+            writeTBQueue adapterEvents $
+              InventoryChanged $ DeviceUpserted <$> parsedDevices
+
+          -- pPrintLightBg "DO WE GET ANYTHINGE?!"
+
+          go
+        
+        GroupSchemaUpdate _topic msg -> do
+          let
+            parsedGroups =
+              case parseGroups msg of
+                Left _error -> []  -- report this somehow
+                Right gs -> gs
+
+            parsedGroupsMap =
+              M.fromList [ (Group._id g, g) | g <- parsedGroups ]
+
+          atomically $
+            modifyDeviceStore' deviceStore $ groups .~ parsedGroupsMap
+
+          atomically $
+            writeTBQueue adapterEvents $
+              InventoryChanged $ GroupUpserted <$> parsedGroups
+
+          go
+
+        DeviceStateUpdate _topic msg -> do
+          atomically $ do
+            deviceStore' <- readTVar deviceStore
+
+            for_ (decodeStateUpdate (deviceStore' ^. devices) msg) $ \stateUpdate -> do
+              let
+                deviceState' =
+                  fromMaybe M.empty $
+                    M.lookup (deviceId stateUpdate) (deviceStore' ^. deviceState)
+                deltas =
+                  calculateDeltas deviceState' (stateValues stateUpdate)
+            
+              modifyDeviceStore' deviceStore $ \ds ->
+                ds & deviceState .~ M.insertWith
+                  M.union
+                  (deviceId stateUpdate)
+                  (M.fromList $ stateValues stateUpdate)
+                  (deviceStore' ^. deviceState)
+          
+              -- pTraceShowM "deltas?"
+              -- pTraceShowM deltas
+              -- pTraceShowM (not . null $ deltas)
+
+              when (not . null $ deltas) $
+                writeTBQueue adapterEvents $
+                  StateChanged [(deviceId stateUpdate, deltas)]
+
+          -- pPrintLightBg "WHAT ABOUT STTE!?"
+
+          go
+
+
+parseDevices :: ByteString -> Either String [Device]
+parseDevices json = do
+  values <- eitherDecode json
+  parseEither (traverse parseDevice) values
+
+  where
+    parseDevice :: Value -> Parser Device
+    parseDevice = withObject "Device" $ \d -> do
+      name' <- d .: "friendly_name"
+      deviceId <- DeviceId <$> d .: "ieee_address"
+      manufacturer' <- d .:? "manufacturer"
+      modelId' <- d .:? "model_id"
+      mExposes <-
+        d .:? "definition" >>= maybe (pure Nothing) (flip parseFieldMaybe "exposes")
+      capabilities' <- parseCapabilities mExposes
+      pure $ Device
+        Transport.Zigbee2MQTT
+        name'
+        deviceId
+        manufacturer'
+        modelId'
+        capabilities'
+
+parseGroups :: ByteString -> Either String [Group]
+parseGroups json = do
+  values <- eitherDecode json
+  parseEither (traverse parseGroup) values
+
+  where
+    parseGroup :: Value -> Parser Group
+    parseGroup = withObject "Group" $ \g -> do
+      gName <- g .: "friendly_name"
+      gId <- g .: "id"
+      gDevices <-  traverse parseGroupMember =<< g .: "members"
+      pure $ Group gId gName gDevices
+
+    parseGroupMember :: Value -> Parser DeviceId
+    parseGroupMember = withObject "GroupMember" $ \gm -> do
+      -- don't care about this right now, may later on, but it's
+      -- Z2M-specific and not really useful atm so ignoring for now
+      -- endpoint' <- gm .: "endpoint"
+      DeviceId <$> gm .: "ieee_address"

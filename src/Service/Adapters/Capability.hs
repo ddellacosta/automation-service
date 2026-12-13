@@ -3,8 +3,8 @@
 module Service.Adapters.Capability
   ( Access(..)
   , Address
-  , Capability(..)
   , Capabilities
+  , Capability(..)
   , ItemType(..)
   , Kind(..)
   , NumericPreset(..)

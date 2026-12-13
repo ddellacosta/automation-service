@@ -88,8 +88,10 @@ library
     , Service.Adapters.Device
     , Service.Adapters.DeviceStore
     , Service.Adapters.ESPHome
+    , Service.Adapters.Event
     , Service.Adapters.Group
     , Service.Adapters.MQTT
+    , Service.Adapters.Transport
     , Service.Adapters.Zigbee2MQTT
     , Service.App
     , Service.App.Logger
@@ -103,6 +105,7 @@ library
     , Service.Automations.StateManager
     , Service.Daemon
     , Service.Device
+    , Service.DeviceService
     , Service.Env
     , Service.Env.Config
     , Service.Group

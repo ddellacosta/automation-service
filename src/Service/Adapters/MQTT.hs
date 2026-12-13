@@ -2,23 +2,20 @@
 {-# LANGUAGE TemplateHaskell #-}
 
 module Service.Adapters.MQTT
- ( Captures(..)
- , TopicCallbackArgs(..)
- , TopicCallbacks(..)
+ ( TopicCallbacks(..)
  , initMQTTClient
  , mqttClientCallback
+ , Msg
  )
 where
 
-import Control.Lens (makeClassyPrisms) --, makeFieldsNoPrefix)
+import Control.Monad (when)
 import Data.ByteString.Lazy (ByteString)
 import Data.Coerce (coerce)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
-import qualified Data.HashMap.Strict as M
 import Data.Maybe (fromJust, fromMaybe)
 import Data.Semigroup ()
-import qualified Data.Text as T
 import Data.X509.CertificateStore (makeCertificateStore, readCertificateStore)
 import Network.Connection (TLSSettings (..))
 import qualified Network.MQTT.Client as MQTT
@@ -26,9 +23,7 @@ import Network.MQTT.Topic (Topic)
 import Network.TLS (ClientHooks (..), ClientParams (..), Credentials (..), Shared (..), Supported (..), Version (..), credentialLoadX509, defaultParamsClient)
 import Network.TLS.Extra.Cipher (ciphersuite_default)
 import Network.URI (URI, parseURI)
-import Service.Adapters.DeviceStore (DeviceStore, DeviceMessage, FrontendMessage)
 import Service.Env (MQTTConfig(..))
-import UnliftIO.STM (TChan, TVar)
 
 -- hacks while spiking
 
@@ -93,26 +88,10 @@ initMQTTClient msgCB (MQTTConfig {..}) = do
       pure $ Just cred'
 
 
-data Captures
-  -- = ESPHomeCaptures (M.HashMap T.Text T.Text)
-  = ESPHomeCaptures Topic
-  | Zigbee2MQTTCaptures Topic
-  deriving (Show)
-  
-makeClassyPrisms ''Captures
-
-
-data TopicCallbackArgs
-  = TopicCallbackArgs
-  { topic :: Topic
-  , msg :: ByteString
-  , deviceStore :: TVar DeviceStore
-  , deviceUpdatesChan :: TChan DeviceMessage
-  , frontendUpdatesChan :: TChan FrontendMessage
-  }
+type Msg = ByteString
 
 type TopicCallbackList = 
-  [(TopicCallbackArgs -> Topic -> IO (Maybe Captures), TopicCallbackArgs -> Captures -> IO ())]
+  [(Topic -> IO Bool, Topic -> Msg -> IO ())]
 
 newtype TopicCallbacks = TopicCallbacks TopicCallbackList
   deriving (Semigroup)
@@ -129,19 +108,14 @@ newtype TopicCallbacks = TopicCallbacks TopicCallbackList
 -- MQTTClient -> Topic -> ByteString -> [Property] -> IO ()
 --
 mqttClientCallback
-  :: TVar DeviceStore
-  -> TChan DeviceMessage
-  -> TChan FrontendMessage
-  -> TopicCallbacks
+  :: TopicCallbacks
   -> MQTT.MessageCallback
-mqttClientCallback deviceStore deviceUpdatesChan frontendUpdatesChan topicCallbacks =
+mqttClientCallback topicCallbacks =
   MQTT.SimpleCallback $ \_mc topic msg _props -> do
     let
       topicCallbacks' = coerce topicCallbacks :: TopicCallbackList
-      topicCallbackArgs =
-        TopicCallbackArgs
-          topic msg deviceStore deviceUpdatesChan frontendUpdatesChan
 
     for_ topicCallbacks' $ \(topicPred, handler) -> do
-      mTopicCaptures <- topicPred topicCallbackArgs topic
-      for_ mTopicCaptures $ handler topicCallbackArgs
+      matchesTopic <- topicPred topic
+      when matchesTopic $ 
+        handler topic msg
