@@ -1,5 +1,6 @@
 module Service.Adapters.Event
  ( AdapterEvent(..)
+ , DeviceEvent(..)
  , InventoryChange(..)
  , StateDeltas
  )
@@ -19,10 +20,16 @@ data InventoryChange
 
 type StateDeltas = [(DeviceId, [(Address, Value)])]
 
--- adapter -> DeviceService
-data AdapterEvent
+data DeviceEvent
   = InventoryChanged [InventoryChange]
   | StateChanged StateDeltas
+  deriving (Show)
+
+-- adapter -> DeviceService
+data AdapterEvent
+  = AdapterDeviceEvent DeviceEvent
+  deriving (Show)
+
 
 -- -- DeviceService -> adapter (if not a direct API call)
 -- data AdapterCommand

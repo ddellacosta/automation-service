@@ -68,8 +68,8 @@ mkMQTTClient config logger subscriptions = do
 
   let
     adapters =
-      [ Z2MAdapter.initAdapter z2mIngress
-      , ESPHomeAdapter.initAdapter esphomeIngress
+      [ Z2MAdapter.initAdapter z2mIngress adapterEvents mc2 deviceStore
+      , ESPHomeAdapter.initAdapter esphomeIngress adapterEvents mc2 deviceStore
       ]
 
   Adapters.initAdapters

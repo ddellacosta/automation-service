@@ -17,13 +17,12 @@ initAdapters
   :: MQTTClient
   -> TVar DeviceStore
   -> TBQueue AdapterEvent
-  -> [TBQueue AdapterEvent -> MQTTClient -> TVar DeviceStore -> IO ()]
+  -> [IO ()]
   -> IO ()
-initAdapters mc deviceStore adapterEvents adapters = do
+initAdapters _mc _deviceStore _adapterEvents adapters = do
 
   -- return handles or store them for cleanup
-  _handles <- for adapters $ \adapter ->
-    async $ adapter adapterEvents mc deviceStore
+  _handles <- for adapters $ async
   
   pure ()
 

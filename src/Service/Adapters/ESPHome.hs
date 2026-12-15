@@ -16,7 +16,7 @@ import Network.MQTT.Client (MQTTClient)
 import Network.MQTT.Topic (Topic, mkFilter, unTopic)
 import Prelude (Bool(..), IO, ($), (<>), pure)
 import Service.Adapters.DeviceStore (DeviceStore)
-import Service.Adapters.Event (AdapterEvent)
+import Service.Adapters.Event (AdapterEvent(..), DeviceEvent(..))
 import Service.Adapters.MQTT (Msg, TopicCallbacks(..))
 import UnliftIO.STM (TBQueue, TVar, atomically, readTBQueue, writeTBQueue)
 
@@ -67,3 +67,4 @@ initAdapter esphomeIngress _adapterEvents mc _deviceStore= do
         DeviceUpdated topic msg -> do
           pPrintLightBg $ "ESPHOME TOPIC " <> topic
           pPrintLightBg $ "ESPHOME MSG " <> msg
+      go

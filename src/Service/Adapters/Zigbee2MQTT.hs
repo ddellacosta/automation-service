@@ -8,10 +8,11 @@ module Service.Adapters.Zigbee2MQTT
  )
 where
 
-import Text.Pretty.Simple (pPrintLightBg)
-import Debug.Pretty.Simple (pTraceShowM)
+-- import Text.Pretty.Simple (pPrintLightBg)
+-- import Debug.Pretty.Simple (pTraceShowM)
 
 import Control.Lens ((^?), (^.), (^..), (.~), (&), _Just, folded, ix)
+import Witherable (wither)
 import Control.Monad (when)
 import Data.Aeson (Value(..), (.:), (.:?), decode, eitherDecode, withObject)
 import Data.Aeson.Key (fromText, toText)
@@ -30,7 +31,7 @@ import qualified Network.MQTT.Client as MQTT
 import Network.MQTT.Client (MQTTClient)
 import Network.MQTT.Topic (Topic, mkFilter, mkTopic, unTopic)
 import Prelude (Bool(..), Eq, IO, Show, String, (.), ($), (<$>), (=<<), (>>=), (<>), (>), (==), (/=), (&&), filter, flip, not, null, pure)
-import Service.Adapters.Event (AdapterEvent(..), InventoryChange(..))
+import Service.Adapters.Event (AdapterEvent(..), DeviceEvent(..), InventoryChange(..))
 import Service.Adapters.Capability (Address, _Binary, kind, parseCapabilities)
 import Service.Adapters.Device (Device(..), DeviceId(..), capabilities, name)
 import Service.Adapters.DeviceStore (DeltaBatch, DeviceState, DeviceStore(..), devices, deviceState, groups, modifyDeviceStore')
@@ -225,7 +226,7 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
 
           atomically $
             writeTBQueue adapterEvents $
-              InventoryChanged $ DeviceUpserted <$> parsedDevices
+              AdapterDeviceEvent . InventoryChanged $ DeviceUpserted <$> parsedDevices
 
           -- pPrintLightBg "DO WE GET ANYTHINGE?!"
 
@@ -246,7 +247,7 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
 
           atomically $
             writeTBQueue adapterEvents $
-              InventoryChanged $ GroupUpserted <$> parsedGroups
+              AdapterDeviceEvent . InventoryChanged $ GroupUpserted <$> parsedGroups
 
           go
 
@@ -275,7 +276,7 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
 
               when (not . null $ deltas) $
                 writeTBQueue adapterEvents $
-                  StateChanged [(deviceId stateUpdate, deltas)]
+                  AdapterDeviceEvent . StateChanged $ [(deviceId stateUpdate, deltas)]
 
           -- pPrintLightBg "WHAT ABOUT STTE!?"
 
@@ -308,15 +309,19 @@ parseDevices json = do
 parseGroups :: ByteString -> Either String [Group]
 parseGroups json = do
   values <- eitherDecode json
-  parseEither (traverse parseGroup) values
+  parseEither (wither parseGroup) values
 
   where
-    parseGroup :: Value -> Parser Group
+    parseGroup :: Value -> Parser (Maybe Group)
     parseGroup = withObject "Group" $ \g -> do
       gName <- g .: "friendly_name"
       gId <- g .: "id"
-      gDevices <-  traverse parseGroupMember =<< g .: "members"
-      pure $ Group gId gName gDevices
+      gDevices <- traverse parseGroupMember =<< g .: "members"
+      pure $
+        if (gId /= 901 && gName /= "default_bind_group") then
+          Just $ Group gId gName gDevices
+        else
+          Nothing
 
     parseGroupMember :: Value -> Parser DeviceId
     parseGroupMember = withObject "GroupMember" $ \gm -> do
