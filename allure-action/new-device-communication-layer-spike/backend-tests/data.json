@@ -1,5 +1,29 @@
 [
   {
+    "runId": 50589707999,
+    "runUniqueId": "50589707999_1797747235919",
+    "testResult": "PASS",
+    "timestamp": 1797747197730,
+    "summary": {
+      "statistic": {
+        "failed": 0,
+        "broken": 0,
+        "skipped": 0,
+        "passed": 35,
+        "unknown": 0,
+        "total": 35
+      },
+      "time": {
+        "start": 1797747197730,
+        "stop": 1797747204749,
+        "duration": 7019,
+        "minDuration": 0,
+        "maxDuration": 7018,
+        "sumDuration": 41044
+      }
+    }
+  },
+  {
     "runId": 49170139401,
     "runUniqueId": "49170139401_1797199696879",
     "testResult": "PASS",
