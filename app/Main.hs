@@ -53,13 +53,15 @@ mkMQTTClient config logger subscriptions = do
   z2mIngress <- newTBQueueIO 1024
   esphomeIngress <- newTBQueueIO 1024
   adapterEvents <- newTBQueueIO 1024
+  adapterCommands <- newTBQueueIO 1024
 
   let
     topicCallbacks =
          (ESPHomeAdapter.topicCallbacks deviceStore esphomeIngress)
       <> (Z2MAdapter.topicCallbacks deviceStore z2mIngress)
   
-  _ <- DeviceService.init adapterEvents
+  (_clientRequests, _adapterEventsAsync, _clientRequestsAsync) <-
+    DeviceService.init adapterEvents adapterCommands
 
   mc2 <- AdapterMQTT.initMQTTClient
     (AdapterMQTT.mqttClientCallback topicCallbacks)
@@ -76,6 +78,7 @@ mkMQTTClient config logger subscriptions = do
     mc2
     deviceStore
     adapterEvents
+    adapterCommands
     adapters
 
   -- handle errors from not being able to connect, etc.?

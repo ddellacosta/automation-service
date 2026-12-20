@@ -107,6 +107,7 @@ library
     , Service.Daemon
     , Service.Device
     , Service.DeviceService
+    , Service.DeviceService.ClientMessage
     , Service.Env
     , Service.Env.Config
     , Service.Group

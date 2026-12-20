@@ -1,5 +1,6 @@
 module Service.Adapters.Event
- ( AdapterEvent(..)
+ ( AdapterCommand(..)
+ , AdapterEvent(..)
  , DeviceEvent(..)
  , InventoryChange(..)
  , StateDeltas
@@ -30,8 +31,6 @@ data AdapterEvent
   = AdapterDeviceEvent DeviceEvent
   deriving (Show)
 
-
--- -- DeviceService -> adapter (if not a direct API call)
--- data AdapterCommand
-  -- don't think we want Target?
---   = PublishDelta Target [(Address, Value)]
+-- DeviceService -> Adapters service
+data AdapterCommand
+  = PublishDelta DeviceId [(Address, Value)]

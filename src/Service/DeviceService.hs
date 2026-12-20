@@ -1,3 +1,5 @@
+{-# LANGUAGE TemplateHaskell #-}
+
 module Service.DeviceService
  ( init
  )
@@ -5,33 +7,44 @@ where
 
 import Text.Pretty.Simple (pPrintLightBg)
 
+import Control.Lens ((%~), (&), makeFieldsNoPrefix)
 import Data.Foldable (foldl')
-import Data.Functor ((<&>))
 import qualified Data.HashMap.Strict as M
-import Data.Traversable (for)
 import qualified Data.Vector as V
-import Prelude (IO, (.), ($), (<$>), (<>), (/=), filter, pure)
-import Service.Adapters.Event (AdapterEvent(..), DeviceEvent(..))
-import Service.DeviceService.ClientMessage (ClientId, ClientRequest(..), ClientUpdate(..), SubscriptionTarget(..))
+import Prelude (IO, ($), (<$>), (<>), (/=), pure)
+import Service.Adapters.Event (AdapterEvent(..), AdapterCommand(..), DeviceEvent(..))
+import Service.DeviceService.ClientMessage (ClientId, ClientRequest(..), ClientRequests, ClientUpdate(..), SubscriptionTarget(..))
 import UnliftIO.Async (Async, async)
 import UnliftIO.STM (TBQueue, TVar, atomically, modifyTVar', newTBQueueIO, newTVarIO, readTBQueue)
 
+type Subscriptions = M.HashMap SubscriptionTarget (V.Vector ClientId)
+type ClientHandles = M.HashMap ClientId (TBQueue ClientUpdate)
 
-init :: TBQueue AdapterEvent -> IO (Async ())
-init adapterEvents = do
+data State
+  = State
+  { _subscriptions :: Subscriptions
+  , _clientHandles :: ClientHandles
+  }
+
+makeFieldsNoPrefix ''State
+
+
+init :: TBQueue AdapterEvent -> TBQueue AdapterCommand -> IO (ClientRequests, Async (), Async ())
+init adapterEvents _adapterCommands = do
   clientRequests <- newTBQueueIO 1024
 
-  subscriptions <- newTVarIO M.empty
-  clientHandles <- newTVarIO M.empty
+  deviceServiceState <- newTVarIO $ State M.empty M.empty
 
-  async $ listenForAdapterEvents
-  async $ listenForClientRequests clientRequests subscriptions clientHandles
+  adapterEventsAsync <- async $ listenForAdapterEvents
+  clientRequestsAsync <- async $ listenForClientRequests clientRequests deviceServiceState
+
+  pure (clientRequests, adapterEventsAsync, clientRequestsAsync)
 
   where
     listenForAdapterEvents = do
       event <- atomically $ readTBQueue adapterEvents
       case event of
-        AdapterDeviceEvent (InventoryChanged inventory) -> do
+        AdapterDeviceEvent (InventoryChanged _inventory) -> do
           -- dumps out A LOT
           -- pPrintLightBg inventory
 
@@ -47,40 +60,41 @@ init adapterEvents = do
 
     listenForClientRequests
       :: TBQueue ClientRequest
-      -> TVar (M.HashMap SubscriptionTarget (V.Vector ClientId))
-      -> TVar (M.HashMap ClientId (TBQueue ClientUpdate))
+      -> TVar State
       -> IO ()
-    listenForClientRequests clientRequests subscriptions clientHandles = do
-      request <- atomically $ readTBQueue clientRequests
+    listenForClientRequests clientRequests' state  = do
+      request <- atomically $ readTBQueue clientRequests'
       case request of
         ClientConnected clientId clientUpdates ->
-          atomically $ modifyTVar' clientHandles $ \clientHandles' ->
-            M.insert clientId clientUpdates clientHandles'
+          atomically $ modifyTVar' state $ \state' ->
+            state' & clientHandles %~ M.insert clientId clientUpdates
 
         ClientDisconnected clientId ->
-          atomically $ modifyTVar' subscriptions $ \subscriptions' ->
-            M.map (V.filter (/= clientId)) subscriptions'
+          atomically $ modifyTVar' state $ \state' ->
+            state' & subscriptions %~ M.map (V.filter (/= clientId))
 
         ClientSubscribe clientId subscriptionTargets ->
-          atomically $ modifyTVar' subscriptions $ \subscriptions' ->
-            foldl' 
-              (\sts target ->
-                 M.insertWith (<>) target (V.singleton clientId) sts 
-              )
-              subscriptions'
-              subscriptionTargets
+          atomically $ modifyTVar' state $
+            subscriptions %~ \subscriptions' ->
+              foldl'
+                (\sts target ->
+                   M.insertWith (<>) target (V.singleton clientId) sts 
+                )
+                subscriptions'
+                subscriptionTargets
 
         ClientUnsubscribe clientId subscriptionTargets ->
-          atomically $ modifyTVar' subscriptions $ \subscriptions' ->
-            foldl' 
-              (\sts target ->
-                 M.alter (V.filter (/= clientId) <$>) target sts
-              )
-              subscriptions'
-              subscriptionTargets
+          atomically $ modifyTVar' state $
+            subscriptions %~ \subscriptions' ->
+              foldl' 
+                (\sts target ->
+                   M.alter (V.filter (/= clientId) <$>) target sts
+                )
+                subscriptions'
+                subscriptionTargets
 
         ClientRequestStateChange _clientId _subscriptionTarget _deltas ->
           -- dispatch back to adapterService...so we need a queue for that
           pure ()
 
-      listenForClientRequests clientRequests subscriptions clientHandles
+      listenForClientRequests clientRequests' state

@@ -1,6 +1,7 @@
 module Service.DeviceService.ClientMessage
  ( ClientId
  , ClientRequest(..)
+ , ClientRequests
  , ClientUpdate(..)
  , SubscriptionTarget(..)
  )
@@ -45,3 +46,4 @@ data ClientRequest
   | ClientUnsubscribe ClientId [SubscriptionTarget]
   | ClientRequestStateChange ClientId SubscriptionTarget [(Address, Value)]
 
+type ClientRequests = TBQueue ClientRequest
