@@ -26,17 +26,16 @@ common shared
 
   build-depends:
       aeson ^>= 2.1.2.1
+    , aeson-pretty ^>= 0.8.10
     , astro ^>= 0.4.3.0
     , base ^>= 4.18.2.0
     , bytestring ^>= 0.11.5.3
-    , bytestring
     , cron ^>= 0.7.1
     , crypton-connection ^>= 0.3.2
     , crypton-x509-store ^>= 1.6.9
     , dhall >= 1.41.1 && < 1.42.2
     , fast-logger ^>= 3.2.2
     , hashable ^>= 1.4.4.0
-    , hashable
     , hslua ^>= 2.3.1
     , hslua-aeson ^>= 2.3.1
     , hslua-marshalling ^>= 2.3.1
@@ -70,6 +69,7 @@ common shared
     , wai-websockets ^>= 3.0.1.2
     , warp ^>= 3.3.31
     , websockets ^>= 0.12.7.3
+    , witherable
 
   default-extensions:
       DeriveGeneric
@@ -84,7 +84,17 @@ library
   import:           shared
   hs-source-dirs:   src
   exposed-modules:
-      Service.App
+      Service.Adapters
+    , Service.Adapters.Capability
+    , Service.Adapters.Device
+    , Service.Adapters.DeviceStore
+    , Service.Adapters.ESPHome
+    , Service.Adapters.Event
+    , Service.Adapters.Group
+    , Service.Adapters.MQTT
+    , Service.Adapters.Transport
+    , Service.Adapters.Zigbee2MQTT
+    , Service.App
     , Service.App.Logger
     , Service.Automation
     , Service.AutomationName
@@ -96,6 +106,8 @@ library
     , Service.Automations.StateManager
     , Service.Daemon
     , Service.Device
+    , Service.DeviceService
+    , Service.DeviceService.ClientMessage
     , Service.Env
     , Service.Env.Config
     , Service.Group
@@ -167,3 +179,9 @@ test-suite automation-service-tests
     -rtsopts
     "-with-rtsopts=-N -T -l"
     -Wall
+
+executable device-smoke
+  import:           shared
+  main-is:          Main.hs
+  hs-source-dirs:   tools/device-smoke
+  build-depends:    automation-service
