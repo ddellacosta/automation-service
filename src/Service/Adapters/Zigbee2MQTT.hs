@@ -9,12 +9,12 @@ module Service.Adapters.Zigbee2MQTT
 where
 
 -- import Text.Pretty.Simple (pPrintLightBg)
--- import Debug.Pretty.Simple (pTraceShowM)
+import Debug.Pretty.Simple (pTraceShowM)
 
 import Control.Lens ((^?), (^.), (^..), (.~), (&), _Just, folded, ix)
 import Witherable (wither)
 import Control.Monad (when)
-import Data.Aeson (Value(..), (.:), (.:?), decode, eitherDecode, withObject)
+import Data.Aeson (Array, Value(..), (.:), (.:?), decode, eitherDecode, withObject)
 import Data.Aeson.Key (fromText, toText)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.KeyMap (foldMapWithKey)
@@ -26,20 +26,29 @@ import qualified Data.HashMap.Strict as M
 import qualified Data.HashSet as HashSet
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import qualified Data.Text as T
-import Data.Traversable (traverse)
+import Data.Traversable (for, forAccumM, traverse)
+import Data.Vector (toList)
 import qualified Network.MQTT.Client as MQTT
 import Network.MQTT.Client (MQTTClient)
 import Network.MQTT.Topic (Topic, mkFilter, mkTopic, unTopic)
-import Prelude (Bool(..), Eq, IO, Show, String, (.), ($), (<$>), (=<<), (>>=), (<>), (>), (==), (/=), (&&), filter, flip, not, null, pure)
+import Prelude (Bool(..), Eq, IO, Show, String, (.), ($), (<$>), (=<<), (>>=), (<>), (>), (==), (/=), (&&), filter, flip, fst, not, null, pure)
 import Service.Adapters.Event (AdapterEvent(..), DeviceEvent(..), InventoryChange(..))
-import Service.Adapters.Capability (Address, _Binary, kind, parseCapabilities)
+import Service.Adapters.Capability (Address, Capability(..), Capabilities, _Binary, kind, parseKind, toAccess)
 import Service.Adapters.Device (Device(..), DeviceId(..), capabilities, name)
 import Service.Adapters.DeviceStore (DeltaBatch, DeviceState, DeviceStore(..), devices, deviceState, groups, modifyDeviceStore')
 import qualified Service.Adapters.Group as Group
 import Service.Adapters.Group (Group(..))
 import Service.Adapters.MQTT (Msg, TopicCallbacks(..))
 import Service.Adapters.Transport as Transport
-import UnliftIO.STM (TBQueue, TVar, atomically, readTBQueue, readTVar, readTVarIO, writeTBQueue)
+import UnliftIO.STM (TBQueue, TVar, atomically, modifyTVar', newTVarIO, readTBQueue, readTVar, readTVarIO, writeTBQueue)
+
+type DeviceAddressPaths = M.HashMap Address [T.Text]
+
+data Z2MState
+  = Z2MState
+  { deviceAddressPaths :: M.HashMap DeviceId DeviceAddressPaths
+  }
+  deriving (Show)
 
 data AdapterMessage
   = DeviceSchemaUpdate Topic Msg
@@ -148,8 +157,12 @@ denormalizeState k v mDevice =
     Nothing ->
       v
 
-deltasToState :: DeviceStore -> DeltaBatch -> Value
-deltasToState deviceStore (deviceId, deltas) = 
+--
+-- encodes automation-service deltas into Z2M state updates for
+-- sending via MQTT
+--
+deltasToState :: Z2MState -> DeviceStore -> DeltaBatch -> Value
+deltasToState z2mState deviceStore (deviceId, deltas) = 
   foldl'
     (\o (propAddr, val) ->
        deltasToState' o (propAddr, denormalizeState propAddr val mDevice)
@@ -158,26 +171,31 @@ deltasToState deviceStore (deviceId, deltas) =
     deltas
   where
     mDevice = deviceStore ^? devices . ix deviceId
+    deviceAddressPaths' = deviceAddressPaths z2mState
+
+    pathsToStateObj :: [T.Text] -> Value -> Value -> Value
+    pathsToStateObj [] _val stateObjectVal = stateObjectVal
+    pathsToStateObj [onlyPath] val (Object stateObj') =
+      Object $ KM.insert (fromText onlyPath) val stateObj'
+    pathsToStateObj (firstPath:restPaths) val (Object stateObj') =
+      let
+        childObj =
+          fromMaybe (Object KM.empty) $ KM.lookup (fromText firstPath) stateObj'
+      in
+        Object $ KM.insert (fromText firstPath)
+          (pathsToStateObj restPaths val childObj)
+          stateObj'
+
+    pathsToStateObj _paths _val notAnObject = notAnObject
 
     deltasToState' :: Value -> (Address, Value) -> Value
-    deltasToState' (Object obj) (propAddr, val) =
-      case T.breakOn "." propAddr of
-        (onlyAddr, "") ->
-          Object $ KM.insert (fromText onlyAddr) val obj
+    deltasToState' stateObjVal (propAddr, val) =
+      case deviceAddressPaths' ^? ix deviceId . ix propAddr of
+        Just paths ->
+          pathsToStateObj paths val stateObjVal
 
-        (firstAddr, restAddr) ->
-          let
-            childObj =
-              fromMaybe (Object KM.empty) $ KM.lookup (fromText firstAddr) obj
-          in 
-            --- maybe should use KM.alterF here?
-            Object $ KM.insert
-              (fromText firstAddr)
-              (deltasToState' childObj (T.drop 1 restAddr, val))
-              obj
-    -- we probably shouldn't get here but this discards any nested
-    -- value, kinda not so great
-    deltasToState' val' (_propAddr, _val) = val'
+        Nothing ->
+          stateObjVal
 
 initAdapter
   :: TBQueue AdapterMessage
@@ -187,19 +205,21 @@ initAdapter
   -> IO ()
 initAdapter z2mIngress adapterEvents mc deviceStore = do
 
+  z2mState <- newTVarIO $ Z2MState M.empty
+
   -- on initialization, subscribe to default Z2M topics
   for_ ["zigbee2mqtt/bridge/devices", "zigbee2mqtt/bridge/groups"] $ \topicText ->
     for_ (mkFilter topicText) $ \topic ->
       MQTT.subscribe mc [(topic, MQTT.subOptions)] []
 
-  go
+  go z2mState
 
   -- maybe don't need to resubscribe to a lot of devices, but it
   -- should be a replacement operation even if a bit inefficient. Can
   -- clean it up later to avoid resubscribing to existing device
   -- topics
   where
-    go = do
+    go z2mState' = do
       adapterMsg <- atomically $ readTBQueue z2mIngress
       case adapterMsg of
         DeviceSchemaUpdate _topic msg -> do
@@ -210,12 +230,16 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
                 Right ds -> ds
 
             parsedDevicesMap =
-              M.fromList [ (_deviceId d, d) | d <- parsedDevices ]
+              M.fromList [ (_deviceId d, d) | (d, _addrPaths) <- parsedDevices ]
 
-          atomically $
+            parsedDeviceAddressPathsMap =
+              M.fromList [ (_deviceId d, addrPaths) | (d, addrPaths) <- parsedDevices ]
+
+          atomically $ do
+            modifyTVar' z2mState' (\_statePaths -> Z2MState parsedDeviceAddressPathsMap) 
             modifyDeviceStore' deviceStore $ devices .~ parsedDevicesMap
 
-          for_ parsedDevices $ \device -> do
+          for_ parsedDevices $ \(device, _addrPaths) -> do
             let
               subTopicText = "zigbee2mqtt/" <> device ^. name
               getTopicText = subTopicText <> "/get"
@@ -224,13 +248,15 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
             for_ (mkTopic getTopicText) $ \topic -> do
               MQTT.publish mc topic "{\"state\": \"\"}" False
 
+          pTraceShowM parsedDeviceAddressPathsMap
+
           atomically $
             writeTBQueue adapterEvents $
-              AdapterDeviceEvent . InventoryChanged $ DeviceUpserted <$> parsedDevices
+              AdapterDeviceEvent . InventoryChanged $ DeviceUpserted . fst <$> parsedDevices
 
           -- pPrintLightBg "DO WE GET ANYTHINGE?!"
 
-          go
+          go z2mState'
         
         GroupSchemaUpdate _topic msg -> do
           let
@@ -249,7 +275,7 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
             writeTBQueue adapterEvents $
               AdapterDeviceEvent . InventoryChanged $ GroupUpserted <$> parsedGroups
 
-          go
+          go z2mState'
 
         DeviceStateUpdate _topic msg -> do
           atomically $ do
@@ -280,16 +306,16 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
 
           -- pPrintLightBg "WHAT ABOUT STTE!?"
 
-          go
+          go z2mState'
 
 
-parseDevices :: ByteString -> Either String [Device]
+parseDevices :: ByteString -> Either String [(Device, DeviceAddressPaths)]
 parseDevices json = do
   values <- eitherDecode json
   parseEither (traverse parseDevice) values
 
   where
-    parseDevice :: Value -> Parser Device
+    parseDevice :: Value -> Parser (Device, DeviceAddressPaths)
     parseDevice = withObject "Device" $ \d -> do
       name' <- d .: "friendly_name"
       deviceId <- DeviceId <$> d .: "ieee_address"
@@ -297,14 +323,18 @@ parseDevices json = do
       modelId' <- d .:? "model_id"
       mExposes <-
         d .:? "definition" >>= maybe (pure Nothing) (flip parseFieldMaybe "exposes")
-      capabilities' <- parseCapabilities mExposes
-      pure $ Device
-        Transport.Zigbee2MQTT
-        name'
-        deviceId
-        manufacturer'
-        modelId'
-        capabilities'
+      (addressPaths, capabilities') <- parseCapabilities mExposes
+      pure $
+        ( Device
+            Transport.Zigbee2MQTT
+            name'
+            deviceId
+            manufacturer'
+            modelId'
+            capabilities'
+
+        , addressPaths
+        )
 
 parseGroups :: ByteString -> Either String [Group]
 parseGroups json = do
@@ -329,3 +359,92 @@ parseGroups json = do
       -- Z2M-specific and not really useful atm so ignoring for now
       -- endpoint' <- gm .: "endpoint"
       DeviceId <$> gm .: "ieee_address"
+
+parseCapability :: Value -> Parser (Address, Capability)
+parseCapability = withObject "Capability" $ \c -> do
+  property' <- c .: "property"
+  label' <- c .: "label"
+  description' <- c .:? "description"
+  kind' <- c .: "type"
+  kindParsed <- parseKind c kind'
+  access' <- c .: "access"
+  pure $
+    ( property'
+    , Capability
+      label'
+      description'
+      kindParsed
+      (toAccess access')
+    )
+
+attachCapabilityKind :: Value -> Capability -> Parser [(Address, Capability)]
+attachCapabilityKind capObj capability =
+  case capObj of 
+    (Object c) -> do
+      mFeatures :: Maybe Array <- c .:? "features"
+
+      case mFeatures of
+        Just features -> for (toList features) $ \c' -> do
+          -- this won't handle composites in the child?
+          (childAddr, childCap) <- parseCapability c'
+          pure $
+            ( childAddr
+            , Capability
+               ((_label capability) <> "-" <> (_label childCap))
+               (_description capability) 
+               (_kind childCap)
+               (_access childCap)
+            )
+        Nothing -> pure $ [ ("", capability) ]
+
+    _ -> pure [ ("", capability) ]
+
+parseCapabilities :: Maybe Array -> Parser (DeviceAddressPaths, Capabilities)
+parseCapabilities mExposes = do
+  let
+    capabilities' =
+      case mExposes of
+        Just exposes -> flip parseEither exposes $ \cs ->
+          forAccumM (M.empty, M.empty) (toList cs) $ \(addrPathsAcc, capsAcc) c' -> do
+            let
+              cap :: Either String (Address, Capability)
+              cap = parseEither parseCapability c'
+
+              constructPath :: T.Text -> T.Text -> (T.Text, [T.Text])
+              constructPath parentAddr = \case
+                "" -> (parentAddr, [parentAddr])
+                childAddr -> (parentAddr <> "." <> childAddr, [parentAddr, childAddr])
+
+            case cap of
+              Right (address, cap') -> do
+                caps <- attachCapabilityKind c' cap'
+                pure
+                  (
+                    foldl'
+                      (\(addrPathsAcc', capsAcc') (childAddr, c) ->
+                         let
+                           (address', addressPaths) = constructPath address childAddr
+                         in
+                           ( M.insert address' addressPaths addrPathsAcc'
+                           , M.insert address' c capsAcc'
+                           )
+                      )
+                      (addrPathsAcc, capsAcc)
+                      caps
+
+                  , ()
+                  )
+
+              -- this needs to be a bit smarter and dispatch differently
+              -- on a real error
+              Left _errorMsg -> do
+                mFeatures <- withObject "features" (\features -> features .:? "features") c'
+                (addrPaths, caps) <- parseCapabilities mFeatures
+                pure ((addrPaths, caps), ())
+
+        Nothing ->
+          Right ((M.empty, M.empty), [()])
+
+  pure $ case capabilities' of
+    Right ((addrPaths', capabilities''), _unit) -> (addrPaths', capabilities'')
+    Left _errorMsg -> (M.empty, M.empty)
