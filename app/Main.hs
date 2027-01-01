@@ -5,6 +5,7 @@ import Prelude hiding (log)
 import Control.Lens ((^.))
 import Control.Lens.Unsound (lensProduct)
 import qualified Data.HashMap.Strict as M
+import qualified Data.HashSet as Set
 import qualified Network.MQTT.Client as MQTT
 import Network.MQTT.Topic (toFilter)
 import qualified Service.App as App
@@ -55,10 +56,15 @@ mkMQTTClient config logger subscriptions = do
   adapterEvents <- newTBQueueIO 1024
   adapterCommands <- newTBQueueIO 1024
 
+  stateTopics <- newTVarIO Set.empty
+
   let
+    discoveryPrefix = "esphome-discovery"
     topicCallbacks =
-         (ESPHomeAdapter.topicCallbacks deviceStore esphomeIngress)
-      <> (Z2MAdapter.topicCallbacks deviceStore z2mIngress)
+      [ ESPHomeAdapter.topicCallback
+          discoveryPrefix stateTopics esphomeIngress
+      , Z2MAdapter.topicCallback z2mIngress
+      ]
   
   (_clientRequests, _adapterEventsAsync, _clientRequestsAsync) <-
     DeviceService.init adapterEvents adapterCommands
@@ -67,11 +73,11 @@ mkMQTTClient config logger subscriptions = do
     (AdapterMQTT.mqttClientCallback topicCallbacks)
     mqttConfig'
 
-
   let
     adapters =
       [ Z2MAdapter.initAdapter z2mIngress adapterEvents mc2 deviceStore
-      , ESPHomeAdapter.initAdapter esphomeIngress adapterEvents mc2 deviceStore
+      , ESPHomeAdapter.initAdapter
+          discoveryPrefix stateTopics deviceStore esphomeIngress adapterEvents mc2
       ]
 
   Adapters.initAdapters

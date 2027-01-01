@@ -24,11 +24,7 @@ module Service.Adapters.Capability
   , pDescription
   , pName
   , pValue
-  , parseKind
   , presets
-  , readable
-  , reports
-  , toAccess
   , unit
   , valueMax
   , valueMin
@@ -37,25 +33,18 @@ module Service.Adapters.Capability
   , valueStep
   , valueToggle
   , values
-  , writeable
   )
 where
 
 import Control.Lens (makeClassyPrisms, makeFieldsNoPrefix)
-import Data.Aeson (FromJSON(..), Object, ToJSON(..), (.:), (.:?), defaultOptions, genericToEncoding, withObject)
-import Data.Aeson.Types (Parser)
-import Data.Bits ((.&.))
-import Data.Foldable (foldl')
+import Data.Aeson (ToJSON(..), defaultOptions, genericToEncoding)
 import qualified Data.HashMap.Strict as M
-import qualified Data.HashSet as HS
 import Data.HashSet (HashSet)
 import Data.Hashable (Hashable (..))
 import Data.Maybe (Maybe(..))
 import qualified Data.Text as T
-import Data.Traversable (for)
-import Data.Vector (toList)
 import GHC.Generics (Generic)
-import Prelude (Bool, Double, Eq, Int, Show, ($), (<$>), (<*>), (=<<), (>), pure)
+import Prelude (Double, Eq, Int, Show)
 
 data NumericPreset = NumericPreset
   { _pName :: T.Text
@@ -126,24 +115,6 @@ instance ToJSON Access where
 
 instance Hashable Access
 
-reports, writeable, readable :: Int -> Bool
-reports a = 1 .&. a > 0
-writeable a = 2 .&. a > 0
-readable a = 4 .&. a > 0
-
-toAccess :: Int -> HashSet Access
-toAccess access =
-  foldl'
-  (\accessSet (accessPred, accessVal) ->
-     if accessPred access
-     then
-       HS.insert accessVal accessSet
-     else
-       accessSet
-  )
-  HS.empty
-  [(reports, Reports), (writeable, Writeable), (readable, Readable)]
-
 data Capability = Capability
   { _label :: T.Text
   , _description :: Maybe T.Text
@@ -162,53 +133,3 @@ type Capabilities = M.HashMap Address Capability
 -- from capability property
 --
 type Address = T.Text
-
-instance FromJSON NumericPreset where
-  parseJSON = withObject "NumericPreset" $ \np ->
-    NumericPreset
-    <$> np .: "name"
-    <*> np .: "value"
-    <*> np .: "description"
-
--- probably need to handle an exception here as this isn't exhaustive,
--- or make a null type or something or pick a default, but don't like
--- any of those options really
-parseKind :: Object -> T.Text -> Parser Kind
-parseKind capObj = \case
- "binary" -> do
-   valueOn' <- capObj .: "value_on"
-   valueOff' <- capObj .: "value_off"
-   valueToggle' <- capObj .:? "value_toggle"
-   pure $ Binary valueOn' valueOff' valueToggle'
- "composite" -> pure Composite
- "enum" -> Enum <$> capObj .: "values"
- "list" -> do
-   itemType' <- capObj .: "item_type"
-   lengthMin' <- capObj .:? "length_min"
-   lengthMax' <- capObj .:? "length_max"
-   parsedItemType <- parseJSON itemType'
-   pure $ List parsedItemType lengthMin' lengthMax'
- "numeric" -> do
-   unit' <- capObj .:? "unit"
-   valueMax' <- capObj .:? "value_max"
-   valueMin' <- capObj .:? "value_min"
-   valueStep' <- capObj .:? "value_step"
-   mPresets <- capObj .:? "presets"
-   parsedPresets <- case mPresets of
-     Just presets' -> for (toList presets') parseJSON
-     Nothing -> pure []
-   pure $ Numeric unit' valueMax' valueMin' valueStep' parsedPresets
- "text" -> pure Text
-
-instance FromJSON ItemType where
-  parseJSON = withObject "ItemType" $ \c -> do
-    name' <- c .: "name"
-    label' <- c .: "label"
-    description' <- c .:? "description"
-    kind' <- parseKind c =<< c .: "type"
-    pure $
-      ItemType
-        name'
-        label'
-        description'
-        kind'

@@ -4,43 +4,45 @@ module Service.Adapters.Zigbee2MQTT
  ( AdapterMessage
  , deltasToState
  , initAdapter
- , topicCallbacks
+ , topicCallback
  )
 where
 
 -- import Text.Pretty.Simple (pPrintLightBg)
 import Debug.Pretty.Simple (pTraceShowM)
 
-import Control.Lens ((^?), (^.), (^..), (.~), (&), _Just, folded, ix)
+import Control.Lens ((^?), (^.), (.~), (&), _Just, ix)
 import Witherable (wither)
 import Control.Monad (when)
-import Data.Aeson (Array, Value(..), (.:), (.:?), decode, eitherDecode, withObject)
+import Data.Aeson (Array, Object, Value(..), (.:), (.:?), decode, eitherDecode, withObject)
 import Data.Aeson.Key (fromText, toText)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.KeyMap (foldMapWithKey)
 import Data.Aeson.Types (Parser, parseEither, parseFieldMaybe, parseMaybe)
+import Data.Bits ((.&.))
 import Data.ByteString.Lazy (ByteString)
 import Data.Foldable (foldl', for_)
 import Data.Either (Either(..))
 import qualified Data.HashMap.Strict as M
 import qualified Data.HashSet as HashSet
+import Data.HashSet (HashSet)
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import qualified Data.Text as T
 import Data.Traversable (for, forAccumM, traverse)
 import Data.Vector (toList)
 import qualified Network.MQTT.Client as MQTT
 import Network.MQTT.Client (MQTTClient)
-import Network.MQTT.Topic (Topic, mkFilter, mkTopic, unTopic)
-import Prelude (Bool(..), Eq, IO, Show, String, (.), ($), (<$>), (=<<), (>>=), (<>), (>), (==), (/=), (&&), filter, flip, fst, not, null, pure)
+import Network.MQTT.Topic (Topic, mkFilter, mkTopic)
+import Prelude (Bool(..), Eq, IO, Int, Show, String, (.), ($), (<$>), (<*>), (=<<), (>>=), (<>), (>), (==), (/=), (&&), filter, flip, fst, not, null, otherwise, pure)
 import Service.Adapters.Event (AdapterEvent(..), DeviceEvent(..), InventoryChange(..))
-import Service.Adapters.Capability (Address, Capability(..), Capabilities, _Binary, kind, parseKind, toAccess)
+import Service.Adapters.Capability (Access(..), Address, Capability(..), Capabilities, ItemType(..), Kind(..), NumericPreset(..), _Binary, kind)
 import Service.Adapters.Device (Device(..), DeviceId(..), capabilities, name)
 import Service.Adapters.DeviceStore (DeltaBatch, DeviceState, DeviceStore(..), devices, deviceState, groups, modifyDeviceStore')
 import qualified Service.Adapters.Group as Group
 import Service.Adapters.Group (Group(..))
-import Service.Adapters.MQTT (Msg, TopicCallbacks(..))
+import Service.Adapters.MQTT (Msg)
 import Service.Adapters.Transport as Transport
-import UnliftIO.STM (TBQueue, TVar, atomically, modifyTVar', newTVarIO, readTBQueue, readTVar, readTVarIO, writeTBQueue)
+import UnliftIO.STM (TBQueue, TVar, atomically, modifyTVar', newTVarIO, readTBQueue, readTVar, writeTBQueue)
 
 type DeviceAddressPaths = M.HashMap Address [T.Text]
 
@@ -55,36 +57,20 @@ data AdapterMessage
   | GroupSchemaUpdate Topic Msg
   | DeviceStateUpdate Topic Msg
 
-matchesDeviceStateTopic :: TVar DeviceStore -> Topic -> IO Bool
-matchesDeviceStateTopic deviceStore msgTopic = do
-  deviceStore' <- readTVarIO deviceStore
+topicCallback :: TBQueue AdapterMessage -> (Topic -> Msg -> IO ())
+topicCallback z2mIngress =
+  \topic msg -> do
+    atomically $
+      case topic of
+        topic'
+          | topic' == "zigbee2mqtt/bridge/devices" ->
+              writeTBQueue z2mIngress $ DeviceSchemaUpdate topic msg
 
-  -- TODO memoize or something
-  let
-    deviceNames = HashSet.fromList $ deviceStore' ^.. devices . folded . name
-  
-  pure $
-    case T.splitOn "/" $ unTopic msgTopic of
-      ["zigbee2mqtt", deviceName] ->
-        HashSet.member deviceName deviceNames
+          | topic' == "zigbee2mqtt/bridge/groups" ->
+              writeTBQueue z2mIngress $ GroupSchemaUpdate topic msg
 
-      _ ->
-        False
-
-topicCallbacks :: TVar DeviceStore -> TBQueue AdapterMessage -> TopicCallbacks
-topicCallbacks deviceStore z2mIngress = TopicCallbacks 
-  [ ( pure . (==) "zigbee2mqtt/bridge/devices"
-    , \topic msg -> atomically $ writeTBQueue z2mIngress $ DeviceSchemaUpdate topic msg
-    )
-
-  , ( pure . (==) "zigbee2mqtt/bridge/groups"
-    , \topic msg -> atomically $ writeTBQueue z2mIngress $ GroupSchemaUpdate topic msg
-    )
-
-  , ( matchesDeviceStateTopic deviceStore
-    , \topic msg -> atomically $ writeTBQueue z2mIngress $ DeviceStateUpdate topic msg
-    )
-  ]
+          | otherwise ->
+              writeTBQueue z2mIngress $ DeviceStateUpdate topic msg
 
 calculateDeltas
   :: DeviceState -- M.HashMap Address Value
@@ -308,7 +294,6 @@ initAdapter z2mIngress adapterEvents mc deviceStore = do
 
           go z2mState'
 
-
 parseDevices :: ByteString -> Either String [(Device, DeviceAddressPaths)]
 parseDevices json = do
   values <- eitherDecode json
@@ -376,6 +361,26 @@ parseCapability = withObject "Capability" $ \c -> do
       kindParsed
       (toAccess access')
     )
+
+  where
+    reports, writeable, readable :: Int -> Bool
+    reports a = 1 .&. a > 0
+    writeable a = 2 .&. a > 0
+    readable a = 4 .&. a > 0
+
+    toAccess :: Int -> HashSet Access
+    toAccess access =
+      foldl'
+      (\accessSet (accessPred, accessVal) ->
+         if accessPred access
+         then
+           HashSet.insert accessVal accessSet
+         else
+           accessSet
+      )
+      HashSet.empty
+      [(reports, Reports), (writeable, Writeable), (readable, Readable)]
+
 
 attachCapabilityKind :: Value -> Capability -> Parser [(Address, Capability)]
 attachCapabilityKind capObj capability =
@@ -448,3 +453,55 @@ parseCapabilities mExposes = do
   pure $ case capabilities' of
     Right ((addrPaths', capabilities''), _unit) -> (addrPaths', capabilities'')
     Left _errorMsg -> (M.empty, M.empty)
+
+-- probably need to handle an exception here as this isn't exhaustive,
+-- or make a null type or something or pick a default, but don't like
+-- any of those options really
+parseKind :: Object -> T.Text -> Parser Kind
+parseKind capObj = \case
+ "binary" -> do
+   valueOn' <- capObj .: "value_on"
+   valueOff' <- capObj .: "value_off"
+   valueToggle' <- capObj .:? "value_toggle"
+   pure $ Binary valueOn' valueOff' valueToggle'
+ "composite" -> pure Composite
+ "enum" -> Enum <$> capObj .: "values"
+ "list" -> do
+   itemType' <- capObj .: "item_type"
+   lengthMin' <- capObj .:? "length_min"
+   lengthMax' <- capObj .:? "length_max"
+   parsedItemType <- parseItemType itemType'
+   pure $ List parsedItemType lengthMin' lengthMax'
+ "numeric" -> do
+   unit' <- capObj .:? "unit"
+   valueMax' <- capObj .:? "value_max"
+   valueMin' <- capObj .:? "value_min"
+   valueStep' <- capObj .:? "value_step"
+   mPresets <- capObj .:? "presets"
+   parsedPresets <- case mPresets of
+     Just presets' -> for (toList presets') parseNumericPreset
+     Nothing -> pure []
+   pure $ Numeric unit' valueMax' valueMin' valueStep' parsedPresets
+ "text" -> pure Text
+
+parseItemType :: Value -> Parser ItemType
+parseItemType =
+  withObject "ItemType" $ \c -> do
+    name' <- c .: "name"
+    label' <- c .: "label"
+    description' <- c .:? "description"
+    kind' <- parseKind c =<< c .: "type"
+    pure $
+      ItemType
+        name'
+        label'
+        description'
+        kind'
+
+parseNumericPreset :: Value -> Parser NumericPreset
+parseNumericPreset =
+  withObject "NumericPreset" $ \np ->
+    NumericPreset
+    <$> np .: "name"
+    <*> np .: "value"
+    <*> np .: "description"

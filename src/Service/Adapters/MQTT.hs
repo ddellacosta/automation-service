@@ -2,16 +2,13 @@
 {-# LANGUAGE TemplateHaskell #-}
 
 module Service.Adapters.MQTT
- ( TopicCallbacks(..)
- , initMQTTClient
+ ( initMQTTClient
  , mqttClientCallback
  , Msg
  )
 where
 
-import Control.Monad (when)
 import Data.ByteString.Lazy (ByteString)
-import Data.Coerce (coerce)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.Maybe (fromJust, fromMaybe)
@@ -90,11 +87,8 @@ initMQTTClient msgCB (MQTTConfig {..}) = do
 
 type Msg = ByteString
 
-type TopicCallbackList = 
-  [(Topic -> IO Bool, Topic -> Msg -> IO ())]
+type TopicCallbacks = [Topic -> Msg -> IO ()]
 
-newtype TopicCallbacks = TopicCallbacks TopicCallbackList
-  deriving (Semigroup)
 
 -- -- each adapter: polymorphic in c, takes an injection
 -- esphomeCallbacks :: (EsphomeTopic -> c) -> TopicCallbacks c
@@ -112,10 +106,5 @@ mqttClientCallback
   -> MQTT.MessageCallback
 mqttClientCallback topicCallbacks =
   MQTT.SimpleCallback $ \_mc topic msg _props -> do
-    let
-      topicCallbacks' = coerce topicCallbacks :: TopicCallbackList
-
-    for_ topicCallbacks' $ \(topicPred, handler) -> do
-      matchesTopic <- topicPred topic
-      when matchesTopic $ 
-        handler topic msg
+    for_ topicCallbacks $ \handler ->
+      handler topic msg
